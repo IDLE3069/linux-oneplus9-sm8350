@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include <dt-bindings/clock/qcom,gcc-sm8350.h>
+
+/* The PMIC GLINK altmode client reports plug orientation to the combo PHY. */
+&usb_1 {
+	/delete-property/ qcom,select-utmi-as-pipe-clk;
+	assigned-clocks = <&gcc GCC_USB30_PRIM_MOCK_UTMI_CLK>;
+	assigned-clock-rates = <19200000>;
+};
+
+&usb_1_dwc3 {
+	/* Set the master rate after the wrapper powers up and resets the core. */
+	assigned-clocks = <&gcc GCC_USB30_PRIM_MASTER_CLK>;
+	assigned-clock-rates = <200000000>;
+	dr_mode = "peripheral";
+	maximum-speed = "super-speed";
+	/* SM8350 can lose event-buffer writes when its USB3 PHY suspends. */
+	snps,dis_u3_susphy_quirk;
+	snps,dis-u1-entry-quirk;
+	snps,dis-u2-entry-quirk;
+	phys = <&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>;
+	phy-names = "usb2-phy", "usb3-phy";
+};
+
+&usb_1_qmpphy {
+	vdda-phy-supply = <&pm8350_l1>;
+	vdda-pll-supply = <&pm8350_l6>;
+	orientation-switch;
+	status = "okay";
+};
+
+&usb_1_dwc3_ss {
+	remote-endpoint = <&usb_1_qmpphy_usb_ss_in>;
+};
+
+&usb_1_qmpphy_usb_ss_in {
+	remote-endpoint = <&usb_1_dwc3_ss>;
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&op9_superspeed_connector>;
+};
+
+&{/pmic-glink/connector@0/ports} {
+	port@1 {
+		reg = <1>;
+
+		op9_superspeed_connector: endpoint {
+			remote-endpoint = <&usb_1_qmpphy_out>;
+		};
+	};
+};

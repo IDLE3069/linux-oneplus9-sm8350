@@ -1,0 +1,72 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+2026-11-22  调整 qcom_battmgr.c 的延迟查询与电池注册逻辑。
+原文件和版权声明见 drivers/power/supply/qcom_battmgr.c，内核许可见根目录 COPYING。
+
+--- a/qcom_battmgr.c
++++ b/qcom_battmgr.c
+@@ -946,7 +946,8 @@
+ 		fallthrough;
+ 	case NOTIF_BAT_STATUS:
+ 	case NOTIF_BAT_PROPERTY:
+-		power_supply_changed(battmgr->bat_psy);
++		if (battmgr->bat_psy)
++			power_supply_changed(battmgr->bat_psy);
+ 		break;
+ 	case NOTIF_USB_PROPERTY:
+ 		power_supply_changed(battmgr->usb_psy);
+@@ -1314,6 +1315,11 @@
+ 
+ static char *qcom_battmgr_battery[] = { "battery" };
+ 
++/* Opt in only after the SM8350 PMIC endpoint has already bound. */
++static bool query_running_service;
++module_param(query_running_service, bool, 0400);
++MODULE_PARM_DESC(query_running_service, "Check the LE2110 USB supply when attaching after the PMIC service");
++
+ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 			      const struct auxiliary_device_id *id)
+ {
+@@ -1368,10 +1374,21 @@
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
+ 					     "failed to register wireless charing power supply\n");
+ 	} else {
+-		battmgr->bat_psy = devm_power_supply_register(dev, &sm8350_bat_psy_desc, &psy_cfg);
+-		if (IS_ERR(battmgr->bat_psy))
+-			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
+-					     "failed to register battery power supply\n");
++		struct device_node *gauge = NULL;
++		bool external_battery;
++
++		/* On the LE2110 the discrete gauge already reports the pack. */
++		if (of_machine_is_compatible("oneplus,lemonade"))
++			gauge = of_find_compatible_node(NULL, NULL, "ti,bq27541");
++		external_battery = gauge && of_device_is_available(gauge);
++		of_node_put(gauge);
++
++		if (!external_battery) {
++			battmgr->bat_psy = devm_power_supply_register(dev, &sm8350_bat_psy_desc, &psy_cfg);
++			if (IS_ERR(battmgr->bat_psy))
++				return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
++						     "failed to register battery power supply\n");
++		}
+ 
+ 		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
+ 		if (IS_ERR(battmgr->usb_psy))
+@@ -1389,7 +1406,15 @@
+ 							  qcom_battmgr_callback,
+ 							  qcom_battmgr_pdr_notify,
+ 							  battmgr);
+-	return PTR_ERR_OR_ZERO(battmgr->client);
++	if (IS_ERR(battmgr->client))
++		return PTR_ERR(battmgr->client);
++
++	if (query_running_service && of_machine_is_compatible("oneplus,lemonade") &&
++	    !battmgr->service_up &&
++	    !qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_ONLINE))
++		qcom_battmgr_pdr_notify(battmgr, SERVREG_SERVICE_STATE_UP);
++
++	return 0;
+ }
+ 
+ static const struct auxiliary_device_id qcom_battmgr_id_table[] = {

@@ -103,3 +103,5 @@
 		bias-pull-down;
 	};
 };
+
+#include "sm8350-oneplus-lemonade-usb3.dtsi"

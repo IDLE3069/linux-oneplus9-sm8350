@@ -1,18 +1,23 @@
-Linux kernel
-============
+一加 9 的 Linux 内核
+===================
 
-There are several guides for kernel developers and users. These guides can
-be rendered in a number of formats, like HTML and PDF. Please read
-Documentation/admin-guide/README.rst first.
+这棵源码树基于 Linux 6.7 和 postmarketOS 的 SM8350 分支。针对一加 9
+标准版（LE2110，lemonade）的改动让手机在 USB 外设模式下使用
+SuperSpeed，也能在只支持 USB 2.0 的端口上使用 High Speed。
 
-In order to build the documentation, use ``make htmldocs`` or
-``make pdfdocs``.  The formatted documentation can also be read online at:
+设备要求、构建步骤、USB 断线恢复和实测数据见 tools/usb/oneplus9/README.md。
+启动镜像需要从自己的设备准备。请先备份，保留可用的恢复方式。
 
-    https://www.kernel.org/doc/html/latest/
+内核文档
+--------
 
-There are various text files in the Documentation/ subdirectory,
-several of them using the Restructured Text markup notation.
+请先阅读 Documentation/translations/zh_CN/admin-guide/README.rst。
+英文原文在 Documentation/admin-guide/README.rst。编译和运行内核所需的
+工具、版本要求及升级时可能遇到的问题见 Documentation/process/changes.rst。
 
-Please read the Documentation/process/changes.rst file, as it contains the
-requirements for building and running the kernel, and information about
-the problems which may result by upgrading your kernel.
+Documentation/ 下有内核开发者和用户指南，其中许多文档使用
+reStructuredText 格式。运行 make htmldocs 或 make pdfdocs 可以生成
+HTML 或 PDF 文档。在线版见 https://www.kernel.org/doc/html/latest/ 。
+
+Linux 内核沿用 GPLv2，详见 COPYING。LE2110 的五个独立用户空间脚本
+采用 GPLv3。设备树和外部程序补丁的许可见 tools/usb/oneplus9/README.md。

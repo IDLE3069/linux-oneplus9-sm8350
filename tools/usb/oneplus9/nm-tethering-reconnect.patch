@@ -1,0 +1,93 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+postmarketOS 50-tethering.sh
+Copyright (c) 2023 Dylan Van Assche
+
+2026-11-22  为 LE2110 调整网络共享重连逻辑，保留 USB 网卡和串口绑定。
+许可全文见 COPYING.GPL-3.0。
+
+--- a/50-tethering.sh
++++ b/50-tethering.sh
+@@ -9,6 +9,11 @@
+ # Must match with the supplied connection profile,
+ # using UUID allows the user to change the connection name if they want to.
+ con_uuid="83bd1823-feca-4c2b-9205-4b83dc792e1f"
++
++# This local dispatcher override applies only to the ordinary OnePlus 9.
++if [ "$(tr '\000' '\n' </sys/firmware/devicetree/base/compatible | head -n1)" != oneplus,lemonade ]; then
++	exec /usr/lib/NetworkManager/dispatcher.d/50-tethering.sh "$@"
++fi
+ 
+ . /usr/share/misc/source_deviceinfo
+ 
+@@ -34,27 +39,33 @@
+ 	exit 0
+ fi
+ 
+-# Trigger a disconnect/connect event on the client side to request a new DHCP lease.
++# A host reset can emit several NM up/down events as the two USB speeds
++# negotiate. The DHCP server still follows these events. Only changing
++# between DHCP providers on an active connection requires a new client lease.
+ reactivate_gadget() {
+-	# Mount configFS
+-	mkdir -p /config
+-	mount -t configfs none /config || true
++	mode_file=/run/oneplus9-usb-tethering.mode
++	previous=$(cat "$mode_file" 2>/dev/null || echo manual)
++	printf '%s\n' "$1" >"$mode_file"
++	[ "$NM_DISPATCHER_ACTION" = reapply ] && [ "$1" != "$previous" ] || return 0
+ 
+-	logger -t nm-tethering "configFS mounted"
+-
+-	# Reactivate gadget
+-	udc=$(cat /config/usb_gadget/g1/UDC)
+-	echo "" > /config/usb_gadget/g1/UDC
+-	sleep 1
+-	echo "$udc" > /config/usb_gadget/g1/UDC
+-
+-	logger -t nm-tethering "gadget reactivated"
+-
+-	# Unmount configFS
+-	umount /config
+-	rm -rf /config
+-
+-	logger -t nm-tethering "configFS unmounted"
++	gadget=/sys/kernel/config/usb_gadget/g1
++	udc=$(cat "$gadget/UDC")
++	[ "$udc" = a600000.usb ] || return 0
++	core=/sys/bus/platform/devices/a600000.usb/of_node
++	if [ "$(tr -d '\000' <"$core/maximum-speed")" = super-speed ] &&
++	   [ "$(od -An -tx1 "$core/assigned-clock-rates" | tr -d ' \n')" = 0bebc200 ]; then
++		# Let the link service serialize this request with its PHY recovery.
++		: >/run/oneplus9-usb-link.renew
++	elif [ "$(cat "/sys/class/udc/$udc/state")" = configured ]; then
++		# The stock kernel has no link service. Keep configfs bound and
++		# use the UDC's standard soft disconnect to renew the client lease.
++		(
++			soft=/sys/class/udc/$udc/soft_connect
++			trap 'echo connect >"$soft"' EXIT
++			echo disconnect >"$soft"
++			sleep 1
++		)
++	fi
+ }
+ 
+ # Default static IP for SSH acccess
+@@ -80,7 +91,7 @@
+ 	fi
+ 
+ 	# Reactivate gadget to apply changes
+-	reactivate_gadget
++	reactivate_gadget manual
+ 	logger -t nm-tethering "USB tethering disabled"
+ }
+ 
+@@ -105,7 +116,7 @@
+ 	logger -t nm-tethering "unudhcpd stopped"
+ 
+ 	# Reactivate gadget to apply changes
+-	reactivate_gadget
++	reactivate_gadget shared
+ 	logger -t nm-tethering "USB tethering enabled"
+ }
+ 

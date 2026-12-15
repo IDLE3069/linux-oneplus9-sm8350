@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+description="Recover the OnePlus 9 USB gadget after stalled port changes"
+supervisor=supervise-daemon
+command=/usr/local/sbin/oneplus9-usb-link
+pidfile=/run/${RC_SVCNAME}.pid
+retry="TERM/45/KILL/5"
+respawn_delay=5
+respawn_max=5
+respawn_period=120
+
+depend() {
+    need localmount
+    after pd-mapper
+    before oneplus-telemetry
+}
+
+start() {
+    local node=/sys/bus/platform/devices/a600000.usb/of_node
+    local ep=/sys/bus/rpmsg/drivers/qcom_pmic_glink_rpmsg
+    local module=/usr/local/lib/oneplus9-usb/qcom_battmgr.ko
+    local busdev late=0
+    [ -e "$node/maximum-speed" ] &&
+        [ "$(tr '\000' '\n' </sys/firmware/devicetree/base/compatible | head -n1)" = oneplus,lemonade ] &&
+        [ "$(tr -d '\000' <"$node/maximum-speed")" = super-speed ] &&
+        [ -e "$node/assigned-clock-rates" ] &&
+        [ "$(od -An -tx1 "$node/assigned-clock-rates" | tr -d ' \n')" = 0bebc200 ] || return 0
+
+    if [ ! -d /sys/module/qcom_battmgr ]; then
+        for busdev in "$ep"/*.PMIC_RTR_ADSP_APPS.*; do
+            [ -L "$busdev" ] && late=1
+        done
+        insmod "$module" query_running_service="$late" || return 1
+    fi
+    default_start
+}

@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Recover the LE2110 NCM/ACM gadget when a port change stalls enumeration."""
+
+import select
+import signal
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from threading import Event
+
+
+UNIT = "a600000.usb"
+UDC = Path("/sys/class/udc") / UNIT
+CORE = Path("/sys/bus/platform/devices") / UNIT
+POWER = CORE / "power"
+WRAPPER_POWER = CORE.resolve().parent / "power"
+GADGET = Path("/sys/kernel/config/usb_gadget/g1")
+SUPPLY = Path("/sys/class/power_supply/qcom-battmgr-usb")
+HIGH = "high-speed"
+SUPER = "super-speed"
+ENUMERATING = ("default", "addressed")
+
+
+def value(path):
+    return path.read_text().strip()
+
+
+def await_configuration(state_file, events, fresh, cap):
+    # sysfs_notify can coalesce several bus transitions into one event. A read
+    # acknowledges the notification on this FD. Ignore an unchanged, stale
+    # "configured" left over from the preceding bind.
+    stable_since = None
+    deadline = time.monotonic() + 7
+    while time.monotonic() < deadline:
+        fresh = bool(events.poll(0)) or fresh
+        state_file.seek(0)
+        state = state_file.read().strip()
+        if state != "configured":
+            fresh = True
+        speed = value(UDC / "current_speed")
+        if (fresh and state == "configured" and value(GADGET / "UDC") == UNIT and
+                speed in ("full-speed", HIGH, SUPER) and
+                (cap != HIGH or speed != SUPER)):
+            if stable_since is None:
+                stable_since = time.monotonic()
+            elif time.monotonic() - stable_since >= 0.35:
+                return True
+        else:
+            stable_since = None
+        # Leave the event pending for the read at the start of the next pass.
+        events.poll(150)
+    return False
+
+
+def reprobe_core():
+    # This 6.7 NCM netdev is a child of the UDC. Recreate it around removal of
+    # the inner core so its sysfs statistics and NetworkManager device survive.
+    driver = Path("/sys/bus/platform/drivers/dwc3")
+    config = GADGET / "configs/c.1"
+    ncm = GADGET / "functions/ncm.usb0"
+    functions = ("ncm.usb0", "acm.usb0")
+    links = {p.name: p.resolve() for p in config.iterdir() if p.is_symlink()}
+    if (CORE.joinpath("driver").resolve() != driver or value(GADGET / "UDC") or
+            links != {name: GADGET / "functions" / name for name in functions} or
+            value(GADGET / "os_desc/use") != "0" or value(ncm / "ifname") != "usb0"):
+        return
+    attrs = {name: (ncm / name).read_bytes() for name in ("dev_addr", "host_addr", "qmult")}
+    attrs.update({p.relative_to(ncm): p.read_bytes() for p in (ncm / "os_desc").glob("*/*")
+                  if p.is_file()})
+    try:
+        for name in functions:
+            (config / name).unlink()
+        ncm.rmdir()
+        (driver / "unbind").write_text(UNIT)
+        time.sleep(0.25)
+    finally:
+        if not (CORE / "driver").exists():
+            (driver / "bind").write_text(UNIT)
+        ncm.mkdir(exist_ok=True)
+        for name, saved in attrs.items():
+            if (ncm / name).read_bytes() != saved:
+                (ncm / name).write_bytes(saved)
+        for name in functions:
+            if not (config / name).is_symlink():
+                (config / name).symlink_to(GADGET / "functions" / name)
+
+
+def try_speed(speed, cycle_phys=False, reprobe=False, arm_detached=False, on_bus_reset=False):
+    binding = GADGET / "UDC"
+    if value(binding) != UNIT:
+        return False
+    if arm_detached:
+        if speed != SUPER or value(UDC / "state") != "not attached":
+            return False
+    elif value(SUPPLY / "online") != "1":
+        return False
+    if on_bus_reset and value(UDC / "state") not in ENUMERATING:
+        return False
+    old_speed = value(GADGET / "max_speed")
+    with ExitStack() as files:
+        binding.write_text("\n")
+        try:
+            if cycle_phys and value(POWER / "control") == value(WRAPPER_POWER / "control") == "on":
+                delay = POWER / "autosuspend_delay_ms"
+                with ExitStack() as restore:
+                    restore.callback(delay.write_text, delay.read_text())
+                    restore.callback((POWER / "control").write_text, "on")
+                    delay.write_text("0")
+                    (POWER / "control").write_text("auto")
+                    deadline = time.monotonic() + 2
+                    while value(POWER / "runtime_status") != "suspended" and time.monotonic() < deadline:
+                        time.sleep(0.05)
+            if reprobe:
+                reprobe_core()
+            (GADGET / "max_speed").write_text(speed)
+            time.sleep(0.35)
+            if not arm_detached:
+                state_file = files.enter_context((UDC / "state").open())
+                events = select.poll()
+                events.register(state_file, select.POLLPRI)
+                fresh = state_file.read().strip() != "configured"
+        except OSError:
+            (GADGET / "max_speed").write_text(old_speed)
+            raise
+        finally:
+            binding.write_text(UNIT)
+        return arm_detached or await_configuration(state_file, events, fresh, speed)
+
+
+def recover():
+    # Establish a new USB2 session before allowing the host to train either
+    # lane. A USB2-only host can keep the high-speed configuration.
+    if value(UDC / "state") not in ENUMERATING:
+        return
+    if not try_speed(HIGH, cycle_phys=True):
+        state = value(UDC / "state")
+        if state in ("configured", "suspended"):
+            return
+        if state not in ("powered", "default", "addressed") or not try_speed(HIGH, reprobe=True):
+            # Keep the next data-capable host free to negotiate either speed.
+            if value(UDC / "state") not in ("configured", "suspended"):
+                try_speed(SUPER)
+            return
+    if not try_speed(SUPER) and value(UDC / "state") in ("powered", *ENUMERATING):
+        try_speed(HIGH, cycle_phys=True)
+
+
+def monitor(stopping, log=print, renew=None):
+    due = None
+    backoff = 8
+    previous = None
+    while not stopping.is_set():
+        try:
+            state = value(UDC / "state")
+            if renew is not None and renew.exists():
+                renew.unlink(missing_ok=True)
+                if state == "configured" and value(GADGET / "UDC") == UNIT:
+                    log("USB reconnect: DHCP mode changed")
+                    try_speed(value(GADGET / "max_speed"))
+                    state = value(UDC / "state")
+            new_reset = previous in ("configured", "suspended") and state in ENUMERATING
+            previous = state
+            if state in ENUMERATING and value(SUPPLY / "online") == "1":
+                now = time.monotonic()
+                if new_reset and value(GADGET / "max_speed") == HIGH:
+                    # The host reset the entire bus while VBUS stayed present.
+                    # An NCM alt-setting change on a configured gadget stays local.
+                    try_speed(SUPER, on_bus_reset=True)
+                    due = time.monotonic() + 3
+                elif due is None:
+                    due = now + 3
+                elif now >= due:
+                    log(f"USB reconnect: stalled in {state}")
+                    try:
+                        recover()
+                    finally:
+                        due = time.monotonic() + backoff
+                        backoff = min(60, backoff * 2)
+                    log(f"USB reconnect: {value(UDC / 'state')} {value(UDC / 'current_speed')}")
+            else:
+                due = None
+                backoff = 8
+                if state == "not attached" and value(GADGET / "max_speed") == HIGH:
+                    try_speed(SUPER, arm_detached=True)
+        except OSError as error:
+            # The remote processor and its power supply may register after
+            # OpenRC starts. Wait for their next real reading.
+            if error.errno not in (2, 19):
+                log(f"USB reconnect: {error}")
+        stopping.wait(0.5)
+
+
+def main():
+    if (Path("/sys/firmware/devicetree/base/compatible").read_bytes().split(b"\0")[0] != b"oneplus,lemonade" or
+            (CORE / "of_node/maximum-speed").read_bytes() != b"super-speed\0" or
+            (CORE / "of_node/assigned-clock-rates").read_bytes() != (200_000_000).to_bytes(4, "big")):
+        return
+    stopping = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    import syslog
+    syslog.openlog("oneplus9-usb-link", syslog.LOG_PID, syslog.LOG_DAEMON)
+    monitor(stopping, syslog.syslog, Path("/run/oneplus9-usb-link.renew"))
+
+
+if __name__ == "__main__":
+    main()
