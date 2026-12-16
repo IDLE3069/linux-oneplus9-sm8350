@@ -490,7 +490,7 @@ static int a6xx_rpmh_start(struct a6xx_gmu *gmu)
 	return 0;
 }
 
-static void a6xx_rpmh_stop(struct a6xx_gmu *gmu)
+static int a6xx_rpmh_stop(struct a6xx_gmu *gmu)
 {
 	int ret;
 	u32 val;
@@ -503,6 +503,7 @@ static void a6xx_rpmh_stop(struct a6xx_gmu *gmu)
 		DRM_DEV_ERROR(gmu->dev, "Unable to power off the GPU RSC\n");
 
 	gmu_write(gmu, REG_A6XX_GMU_RSCC_CONTROL_REQ, 0);
+	return ret;
 }
 
 static inline void pdc_write(void __iomem *ptr, u32 offset, u32 value)
@@ -513,7 +514,7 @@ static inline void pdc_write(void __iomem *ptr, u32 offset, u32 value)
 static void __iomem *a6xx_gmu_get_mmio(struct platform_device *pdev,
 		const char *name);
 
-static void a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
+static int a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
@@ -523,9 +524,10 @@ static void a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
 	void __iomem *seqptr = NULL;
 	uint32_t pdc_address_offset;
 	bool pdc_in_aop = false;
+	int ret;
 
 	if (IS_ERR(pdcptr))
-		goto err;
+		return PTR_ERR(pdcptr);
 
 	if (adreno_is_a650(adreno_gpu) ||
 	    adreno_is_a660_family(adreno_gpu) ||
@@ -540,8 +542,10 @@ static void a6xx_gmu_rpmh_init(struct a6xx_gmu *gmu)
 
 	if (!pdc_in_aop) {
 		seqptr = a6xx_gmu_get_mmio(pdev, "gmu_pdc_seq");
-		if (IS_ERR(seqptr))
+		if (IS_ERR(seqptr)) {
+			ret = PTR_ERR(seqptr);
 			goto err;
+		}
 	}
 
 	/* Disable SDE clock gating */
@@ -632,13 +636,14 @@ setup_pdc:
 	/* ensure no writes happen before the uCode is fully written */
 	wmb();
 
-	a6xx_rpmh_stop(gmu);
+	ret = a6xx_rpmh_stop(gmu);
 
 err:
-	if (!IS_ERR_OR_NULL(pdcptr))
-		iounmap(pdcptr);
+	iounmap(pdcptr);
 	if (!IS_ERR_OR_NULL(seqptr))
 		iounmap(seqptr);
+
+	return ret;
 }
 
 /*
@@ -997,17 +1002,19 @@ static void a6xx_gmu_set_initial_freq(struct msm_gpu *gpu, struct a6xx_gmu *gmu)
 	dev_pm_opp_put(gpu_opp);
 }
 
-static void a6xx_gmu_set_initial_bw(struct msm_gpu *gpu, struct a6xx_gmu *gmu)
+static int a6xx_gmu_set_initial_bw(struct msm_gpu *gpu, struct a6xx_gmu *gmu)
 {
 	struct dev_pm_opp *gpu_opp;
 	unsigned long gpu_freq = gmu->gpu_freqs[gmu->current_perf_index];
+	int ret;
 
 	gpu_opp = dev_pm_opp_find_freq_exact(&gpu->pdev->dev, gpu_freq, true);
 	if (IS_ERR(gpu_opp))
-		return;
+		return PTR_ERR(gpu_opp);
 
-	dev_pm_opp_set_opp(&gpu->pdev->dev, gpu_opp);
+	ret = dev_pm_opp_set_opp(&gpu->pdev->dev, gpu_opp);
 	dev_pm_opp_put(gpu_opp);
+	return ret;
 }
 
 int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
@@ -1030,30 +1037,39 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 			dev_err(gmu->dev, "failed to send GPU ACD state\n");
 	}
 
-	/* Turn on the resources */
-	pm_runtime_get_sync(gmu->dev);
-
-	/*
-	 * "enable" the GX power domain which won't actually do anything but it
-	 * will make sure that the refcounting is correct in case we need to
-	 * bring down the GX after a GMU failure
-	 */
-	if (!IS_ERR_OR_NULL(gmu->gxpd))
-		pm_runtime_get_sync(gmu->gxpd);
-
-	/* Use a known rate to bring up the GMU */
-	clk_set_rate(gmu->core_clk, 200000000);
-	clk_set_rate(gmu->hub_clk, adreno_is_a740_family(adreno_gpu) ?
-		     200000000 : 150000000);
-	ret = clk_bulk_prepare_enable(gmu->nr_clocks, gmu->clocks);
-	if (ret) {
-		pm_runtime_put(gmu->gxpd);
-		pm_runtime_put(gmu->dev);
+	/* Do not touch the GMU until both domains and its clocks are ready. */
+	ret = pm_runtime_resume_and_get(gmu->dev);
+	if (ret)
 		return ret;
+
+	if (!IS_ERR_OR_NULL(gmu->gxpd)) {
+		ret = pm_runtime_resume_and_get(gmu->gxpd);
+		if (ret)
+			goto put_cx;
 	}
 
-	/* Set the bus quota to a reasonable value for boot */
-	a6xx_gmu_set_initial_bw(gpu, gmu);
+	ret = clk_set_rate(gmu->core_clk, 200000000);
+	if (ret)
+		goto put_gx;
+	ret = clk_set_rate(gmu->hub_clk, adreno_is_a740_family(adreno_gpu) ?
+			   200000000 : 150000000);
+	if (ret)
+		goto put_gx;
+	ret = clk_bulk_prepare_enable(gmu->nr_clocks, gmu->clocks);
+	if (ret)
+		goto put_gx;
+
+	ret = a6xx_gmu_set_initial_bw(gpu, gmu);
+	if (ret)
+		goto disable_clocks;
+
+	if (gmu->rpmh_pending) {
+		lockdep_assert_held(&gmu->lock);
+		ret = a6xx_gmu_rpmh_init(gmu);
+		if (ret)
+			goto drop_bw;
+		gmu->rpmh_pending = false;
+	}
 
 	/* Enable the GMU interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, ~0);
@@ -1094,15 +1110,20 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	/* Set the GPU to the current freq */
 	a6xx_gmu_set_initial_freq(gpu, gmu);
 
-out:
-	/* On failure, shut down the GMU to leave it in a good state */
-	if (ret) {
-		disable_irq(gmu->gmu_irq);
-		a6xx_rpmh_stop(gmu);
-		pm_runtime_put(gmu->gxpd);
-		pm_runtime_put(gmu->dev);
-	}
+	return 0;
 
+out:
+	disable_irq(gmu->gmu_irq);
+	a6xx_rpmh_stop(gmu);
+drop_bw:
+	dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
+disable_clocks:
+	clk_bulk_disable_unprepare(gmu->nr_clocks, gmu->clocks);
+put_gx:
+	if (!IS_ERR_OR_NULL(gmu->gxpd))
+		pm_runtime_put_sync(gmu->gxpd);
+put_cx:
+	pm_runtime_put_sync(gmu->dev);
 	return ret;
 }
 
@@ -1235,6 +1256,7 @@ static int a6xx_gmu_memory_alloc(struct a6xx_gmu *gmu, struct a6xx_gmu_bo *bo,
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct drm_device *dev = a6xx_gpu->base.base.dev;
+	struct drm_gem_object *obj;
 	uint32_t flags = MSM_BO_WC;
 	u64 range_start, range_end;
 	int ret;
@@ -1252,23 +1274,31 @@ static int a6xx_gmu_memory_alloc(struct a6xx_gmu *gmu, struct a6xx_gmu_bo *bo,
 		flags |= MSM_BO_MAP_PRIV;
 	}
 
-	bo->obj = msm_gem_new(dev, size, flags);
-	if (IS_ERR(bo->obj))
-		return PTR_ERR(bo->obj);
+	obj = msm_gem_new(dev, size, flags);
+	if (IS_ERR(obj))
+		return PTR_ERR(obj);
 
-	ret = msm_gem_get_and_pin_iova_range(bo->obj, gmu->aspace, &bo->iova,
+	ret = msm_gem_get_and_pin_iova_range(obj, gmu->aspace, &bo->iova,
 					     range_start, range_end);
-	if (ret) {
-		drm_gem_object_put(bo->obj);
-		return ret;
+	if (ret)
+		goto put_object;
+
+	bo->virt = msm_gem_get_vaddr(obj);
+	if (IS_ERR(bo->virt)) {
+		ret = PTR_ERR(bo->virt);
+		msm_gem_unpin_iova(obj, gmu->aspace);
+		goto put_object;
 	}
 
-	bo->virt = msm_gem_get_vaddr(bo->obj);
+	/* Publish the object only after both mappings have succeeded. */
+	bo->obj = obj;
 	bo->size = size;
-
-	msm_gem_object_set_name(bo->obj, name);
-
+	msm_gem_object_set_name(obj, name);
 	return 0;
+
+put_object:
+	drm_gem_object_put(obj);
+	return ret;
 }
 
 static int a6xx_gmu_memory_probe(struct a6xx_gmu *gmu)
@@ -1282,8 +1312,11 @@ static int a6xx_gmu_memory_probe(struct a6xx_gmu *gmu)
 		return PTR_ERR(mmu);
 
 	gmu->aspace = msm_gem_address_space_create(mmu, "gmu", 0x0, 0x80000000);
-	if (IS_ERR(gmu->aspace))
+	if (IS_ERR(gmu->aspace)) {
+		mmu->funcs->detach(mmu);
+		mmu->funcs->destroy(mmu);
 		return PTR_ERR(gmu->aspace);
+	}
 
 	return 0;
 }
@@ -1398,8 +1431,11 @@ static int a6xx_gmu_rpmh_votes_init(struct a6xx_gmu *gmu)
 	ret = a6xx_gmu_rpmh_arc_votes_init(&gpu->pdev->dev, gmu->gx_arc_votes,
 		gmu->gpu_freqs, gmu->nr_gpu_freqs, "gfx.lvl");
 
+	if (ret)
+		return ret;
+
 	/* Build the CX votes */
-	ret |= a6xx_gmu_rpmh_arc_votes_init(gmu->dev, gmu->cx_arc_votes,
+	ret = a6xx_gmu_rpmh_arc_votes_init(gmu->dev, gmu->cx_arc_votes,
 		gmu->gmu_freqs, gmu->nr_gmu_freqs, "cx.lvl");
 
 	return ret;
@@ -1449,7 +1485,7 @@ static int a6xx_gmu_pwrlevels_probe(struct a6xx_gmu *gmu)
 	 * The GMU handles its own frequency switching so build a list of
 	 * available frequencies to send during initialization
 	 */
-	ret = devm_pm_opp_of_add_table(gmu->dev);
+	ret = dev_pm_opp_of_add_table(gmu->dev);
 	if (ret) {
 		DRM_DEV_ERROR(gmu->dev, "Unable to set the OPP table for the GMU\n");
 		return ret;
@@ -1467,16 +1503,23 @@ static int a6xx_gmu_pwrlevels_probe(struct a6xx_gmu *gmu)
 
 	gmu->current_perf_index = gmu->nr_gpu_freqs - 1;
 
-	/* Build the list of RPMh votes that we'll send to the GMU */
-	return a6xx_gmu_rpmh_votes_init(gmu);
+	/* Entry zero is the off state, not a usable performance level. */
+	if (gmu->nr_gpu_freqs < 2 || gmu->nr_gmu_freqs < 2)
+		ret = -EINVAL;
+	else
+		ret = a6xx_gmu_rpmh_votes_init(gmu);
+	if (ret)
+		dev_pm_opp_of_remove_table(gmu->dev);
+
+	return ret;
 }
 
 static int a6xx_gmu_clocks_probe(struct a6xx_gmu *gmu)
 {
-	int ret = devm_clk_bulk_get_all(gmu->dev, &gmu->clocks);
+	int ret = clk_bulk_get_all(gmu->dev, &gmu->clocks);
 
 	if (ret < 1)
-		return ret;
+		return ret ?: -ENODEV;
 
 	gmu->nr_clocks = ret;
 
@@ -1516,15 +1559,16 @@ static int a6xx_gmu_get_irq(struct a6xx_gmu *gmu, struct platform_device *pdev,
 	int irq, ret;
 
 	irq = platform_get_irq_byname(pdev, name);
+	if (irq < 0)
+		return irq;
 
-	ret = request_irq(irq, handler, IRQF_TRIGGER_HIGH, name, gmu);
+	ret = request_irq(irq, handler, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
+			  name, gmu);
 	if (ret) {
 		DRM_DEV_ERROR(&pdev->dev, "Unable to get interrupt %s %d\n",
 			      name, ret);
 		return ret;
 	}
-
-	disable_irq(irq);
 
 	return irq;
 }
@@ -1533,7 +1577,6 @@ void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
 {
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
-	struct platform_device *pdev = to_platform_device(gmu->dev);
 
 	mutex_lock(&gmu->lock);
 	if (!gmu->initialized) {
@@ -1544,6 +1587,12 @@ void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
 	gmu->initialized = false;
 
 	mutex_unlock(&gmu->lock);
+
+	if (!adreno_has_gmu_wrapper(adreno_gpu)) {
+		free_irq(gmu->gmu_irq, gmu);
+		free_irq(gmu->hfi_irq, gmu);
+		dev_pm_opp_of_remove_table(gmu->dev);
+	}
 
 	pm_runtime_force_suspend(gmu->dev);
 
@@ -1561,18 +1610,16 @@ void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu)
 	if (!IS_ERR_OR_NULL(gmu->qmp))
 		qmp_put(gmu->qmp);
 
+	if (!adreno_has_gmu_wrapper(adreno_gpu)) {
+		if (adreno_is_a650_family(adreno_gpu) || adreno_is_a7xx(adreno_gpu))
+			iounmap(gmu->rscc);
+		a6xx_gmu_memory_free(gmu);
+		clk_bulk_put_all(gmu->nr_clocks, gmu->clocks);
+	}
+
 	iounmap(gmu->mmio);
-	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "rscc"))
-		iounmap(gmu->rscc);
 	gmu->mmio = NULL;
 	gmu->rscc = NULL;
-
-	if (!adreno_has_gmu_wrapper(adreno_gpu)) {
-		a6xx_gmu_memory_free(gmu);
-
-		free_irq(gmu->gmu_irq, gmu);
-		free_irq(gmu->hfi_irq, gmu);
-	}
 
 	/* Drop reference taken in of_find_device_by_node */
 	put_device(gmu->dev);
@@ -1665,22 +1712,30 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 
 	gmu->dev = &pdev->dev;
 
-	of_dma_configure(gmu->dev, node, true);
+	ret = of_dma_configure(gmu->dev, node, true);
+	if (ret)
+		goto err_put_device;
+	if (!device_iommu_mapped(gmu->dev)) {
+		ret = -ENODEV;
+		goto err_put_device;
+	}
 
 	/* Fow now, don't do anything fancy until we get our feet under us */
 	gmu->idle_level = GMU_IDLE_STATE_ACTIVE;
 
 	pm_runtime_enable(gmu->dev);
 
-	/* Get the list of clocks */
 	ret = a6xx_gmu_clocks_probe(gmu);
 	if (ret)
-		goto err_put_device;
+		goto err_pm;
+	if (adreno_is_a660(adreno_gpu) && (!gmu->core_clk || !gmu->hub_clk)) {
+		ret = -ENODEV;
+		goto err_clocks;
+	}
 
 	ret = a6xx_gmu_memory_probe(gmu);
 	if (ret)
-		goto err_put_device;
-
+		goto err_clocks;
 
 	/* A660 now requires handling "prealloc requests" in GMU firmware
 	 * For now just hardcode allocations based on the known firmware.
@@ -1759,26 +1814,28 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 	    adreno_is_a7xx(adreno_gpu)) {
 		gmu->rscc = a6xx_gmu_get_mmio(pdev, "rscc");
 		if (IS_ERR(gmu->rscc)) {
-			ret = -ENODEV;
+			ret = PTR_ERR(gmu->rscc);
 			goto err_mmio;
 		}
 	} else {
 		gmu->rscc = gmu->mmio + 0x23000;
 	}
 
-	/* Get the HFI and GMU interrupts */
 	gmu->hfi_irq = a6xx_gmu_get_irq(gmu, pdev, "hfi", a6xx_hfi_irq);
+	if (gmu->hfi_irq < 0) {
+		ret = gmu->hfi_irq;
+		goto err_rscc;
+	}
 	gmu->gmu_irq = a6xx_gmu_get_irq(gmu, pdev, "gmu", a6xx_gmu_irq);
-
-	if (gmu->hfi_irq < 0 || gmu->gmu_irq < 0) {
-		ret = -ENODEV;
-		goto err_mmio;
+	if (gmu->gmu_irq < 0) {
+		ret = gmu->gmu_irq;
+		goto err_hfi;
 	}
 
 	gmu->cxpd = dev_pm_domain_attach_by_name(gmu->dev, "cx");
-	if (IS_ERR(gmu->cxpd)) {
-		ret = PTR_ERR(gmu->cxpd);
-		goto err_mmio;
+	if (IS_ERR_OR_NULL(gmu->cxpd)) {
+		ret = gmu->cxpd ? PTR_ERR(gmu->cxpd) : -ENODEV;
+		goto err_irq;
 	}
 
 	link = device_link_add(gmu->dev, gmu->cxpd, DL_FLAG_PM_RUNTIME);
@@ -1790,7 +1847,7 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 	gmu->qmp = qmp_get(gmu->dev);
 	if (IS_ERR(gmu->qmp) && adreno_is_a7xx(adreno_gpu)) {
 		ret = PTR_ERR(gmu->qmp);
-		goto remove_device_link;
+		goto detach_cxpd;
 	}
 
 	init_completion(&gmu->pd_gate);
@@ -1803,34 +1860,56 @@ int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node)
 	 */
 	gmu->gxpd = dev_pm_domain_attach_by_name(gmu->dev, "gx");
 
-	/* Get the power levels for the GMU and GPU */
-	a6xx_gmu_pwrlevels_probe(gmu);
+	if (IS_ERR_OR_NULL(gmu->gxpd) && adreno_is_a660(adreno_gpu)) {
+		ret = gmu->gxpd ? PTR_ERR(gmu->gxpd) : -ENODEV;
+		goto put_qmp;
+	}
+
+	ret = a6xx_gmu_pwrlevels_probe(gmu);
+	if (ret)
+		goto detach_gxpd;
 
 	/* Set up the HFI queues */
 	a6xx_hfi_init(gmu);
 
-	/* Initialize RPMh */
-	a6xx_gmu_rpmh_init(gmu);
+	/* The OP9 probe has no explicit CX/GX reference. RPMh setup
+	 * programs RSCC/PDC and polls GMU registers before first boot.
+	 */
+	if (adreno_is_a660(adreno_gpu) && of_machine_is_compatible("oneplus,lemonade"))
+		gmu->rpmh_pending = true;
+	else
+		a6xx_gmu_rpmh_init(gmu);
 
 	gmu->initialized = true;
 
 	return 0;
 
-remove_device_link:
-	device_link_del(link);
-
+detach_gxpd:
+	if (!IS_ERR_OR_NULL(gmu->gxpd)) {
+		pm_runtime_disable(gmu->gxpd);
+		dev_pm_domain_detach(gmu->gxpd, false);
+	}
+put_qmp:
+	if (!IS_ERR_OR_NULL(gmu->qmp))
+		qmp_put(gmu->qmp);
 detach_cxpd:
+	/* Detaching the virtual domain device also drops its managed link. */
 	dev_pm_domain_detach(gmu->cxpd, false);
-
+err_irq:
+	free_irq(gmu->gmu_irq, gmu);
+err_hfi:
+	free_irq(gmu->hfi_irq, gmu);
+err_rscc:
+	if (adreno_is_a650_family(adreno_gpu) || adreno_is_a7xx(adreno_gpu))
+		iounmap(gmu->rscc);
 err_mmio:
 	iounmap(gmu->mmio);
-	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "rscc"))
-		iounmap(gmu->rscc);
-	free_irq(gmu->gmu_irq, gmu);
-	free_irq(gmu->hfi_irq, gmu);
-
 err_memory:
 	a6xx_gmu_memory_free(gmu);
+err_clocks:
+	clk_bulk_put_all(gmu->nr_clocks, gmu->clocks);
+err_pm:
+	pm_runtime_disable(gmu->dev);
 err_put_device:
 	/* Drop reference taken in of_find_device_by_node */
 	put_device(gmu->dev);
