@@ -40,8 +40,7 @@ int qca_read_soc_version(struct hci_dev *hdev, struct qca_btsoc_version *ver,
 	}
 
 	cmd = EDL_PATCH_VER_REQ_CMD;
-	// XXX: Document this or *something* idk,, gross
-	timeout = (soc_type == QCA_QCA6490) ? HCI_INIT_TIMEOUT*10 : HCI_INIT_TIMEOUT;
+	timeout = HCI_INIT_TIMEOUT;
 	skb = __hci_cmd_sync_ev(hdev, EDL_PATCH_CMD_OPCODE, EDL_PATCH_CMD_LEN,
 					&cmd, event_type, timeout);
 	if (IS_ERR(skb)) {
