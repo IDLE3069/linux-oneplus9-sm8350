@@ -2,11 +2,17 @@
 ===================
 
 这棵源码树基于 Linux 6.7 和 postmarketOS 的 SM8350 分支。针对一加 9
-标准版（LE2110，lemonade）的改动让手机在 USB 外设模式下使用
-SuperSpeed，也能在只支持 USB 2.0 的端口上使用 High Speed。
+标准版（LE2110，lemonade）的改动包含：
 
-设备要求、构建步骤、USB 断线恢复和实测数据见 tools/usb/oneplus9/README.md。
-启动镜像需要从自己的设备准备。请先备份，保留可用的恢复方式。
+- USB 3.0 外设模式（SuperSpeed / High Speed 回落）及 NCM 防丢包修复；
+- 无屏 DSI 时钟过滤（dispcc_sm8250.op9_skip_dsi=1）；
+- Adreno 660 无头渲染模式（msm.op9_render_only=1）与 GPU 设备树节点启用；
+- GENI 串口空包重装与 QCA6490 蓝牙流控、下电延时及超时修复；
+- 可选的 I/O 记账内核配置片段（arch/arm64/configs/lemonade-io.config）。
+
+改动总览见 .github/README.md；USB 3.0 的设备要求、构建步骤、断线恢复
+和实测数据见 tools/usb/oneplus9/README.md。启动镜像需要从自己的设备准备。
+请先备份，保留可用的恢复方式。
 
 内核文档
 --------

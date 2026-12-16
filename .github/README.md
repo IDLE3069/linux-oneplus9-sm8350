@@ -1,10 +1,46 @@
-# 一加 9 的 USB 3.0 外设模式
+# 一加 9（LE2110）主线 Linux 内核适配
 
-这份 Linux 内核源码为运行 postmarketOS 的一加 9 标准版（LE2110，`lemonade`）启用 USB SuperSpeed。手机通过同一根线提供 USB 网卡（NCM）和串口（ACM）。接入 USB 3 端口时可以协商到 **5 Gb/s**，接入 USB 2 端口时可以回落到 **480 Mb/s**。
+这份 Linux 内核源码基于 Linux 6.7 与 postmarketOS 的 SM8350 分支，面向运行 postmarketOS 的一加 9 标准版（LE2110，`lemonade`），在启用 USB 3.0 外设模式的基础上，补充了无屏运行、Adreno 660 无头渲染、蓝牙初始化与 I/O 记账等已实机验证的修复。
 
-[构建、安装与测试记录](../tools/usb/oneplus9/README.md) · [设备树改动](../arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonade-usb3.dtsi) · [内核配置片段](../arch/arm64/configs/lemonade-usb3.config)
+[USB 3.0 构建、安装与测试记录](../tools/usb/oneplus9/README.md) · [USB 3.0 设备树改动](../arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonade-usb3.dtsi) · [USB 3.0 内核配置片段](../arch/arm64/configs/lemonade-usb3.config) · [I/O 记账内核配置片段](../arch/arm64/configs/lemonade-io.config)
 
-## 适用范围
+## 新增改动一览
+
+除原有的 USB 3.0 外设模式（5 Gb/s SuperSpeed NCM/ACM 及断线恢复）外，`main` 分支还包含以下 5 组已在一加 9 真机验证的内核补丁：
+
+1. **无屏 DSI 时钟过滤（`dispcc_sm8250`）**
+   - 改动文件：`drivers/clk/qcom/dispcc-sm8250.c`
+   - 启动参数：`dispcc_sm8250.op9_skip_dsi=1`（默认关闭）
+   - 在无屏运行且无显示消费者绑定时跳过未使用的 DSI byte/pixel 时钟，避免 DISPCC 运行时挂起期间触发无父时钟报错；启用原生 DSI 屏幕时保持默认关闭即可。
+2. **USB NCM 防丢包修复（上游回溯）**
+   - 改动文件：`drivers/usb/gadget/function/f_ncm.c`（上游提交 `76c51146820c`）
+   - 修复 Windows 主机在 NTB 末尾额外补 1 字节时导致整批已解析 NCM 数据包被误丢弃的问题。
+3. **I/O 记账内核配置片段**
+   - 新增文件：`arch/arm64/configs/lemonade-io.config`
+   - 可选开启 `CONFIG_TASKSTATS`、`CONFIG_TASK_XACCT`、`CONFIG_TASK_IO_ACCOUNTING` 与 `CONFIG_BLK_DEV_THROTTLING`，用于按进程观测与限制磁盘 I/O。
+4. **Adreno 660 无头渲染与 GPU 节点启用**
+   - 改动文件：`drivers/gpu/drm/msm/msm_drv.c`、`drivers/gpu/drm/msm/msm_gpu.c`、`drivers/gpu/drm/msm/adreno/`、`arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonade.dts`
+   - 启动参数：`msm.op9_render_only=1`（默认关闭）
+   - 在设备树中启用 `lemonade` 的 `&gpu`（`gpu@3d00000`）节点，支持在不依赖 MDSS 显示管线的情况下初始化 Adreno 660 渲染节点，并补齐 Adreno 与 GMU 初始化错误路径的资源回滚与释放。
+5. **GENI 串口与 QCA6490 蓝牙初始化修复**
+   - 改动文件：`drivers/tty/serial/qcom_geni_serial.c`、`drivers/bluetooth/hci_qca.c`、`drivers/bluetooth/btqca.c`
+   - 修复 GENI UART 收到空包 RX DMA 完成中断后未重新装填缓冲区导致串口停滞的问题；为 QCA6490 补齐波特率切换前后的 UART 流控、下电 100 ms 复位延时，并恢复标准的 10 秒初始化超时。
+
+### 无头模式推荐内核启动参数
+
+若将一加 9 作为无屏 Linux 主机使用并启用 Adreno 660 无头渲染，可在启动参数中追加：
+
+```text
+dispcc_sm8250.op9_skip_dsi=1 msm.op9_render_only=1
+```
+
+若设备仍连接原生 DSI 屏幕，请不要添加上述两个参数。
+
+## USB 3.0 外设模式
+
+手机通过同一根线提供 USB 网卡（NCM）和串口（ACM）。接入 USB 3 端口时可以协商到 **5 Gb/s**，接入 USB 2 端口时可以回落到 **480 Mb/s**。
+
+### 适用范围
 
 只在 LE2110、postmarketOS v26.06 和 Windows 主机的组合上做过下列测试。控制器固定为外设模式。这里的结论不涵盖一加 9 Pro、USB 主机模式或其他系统。
 
