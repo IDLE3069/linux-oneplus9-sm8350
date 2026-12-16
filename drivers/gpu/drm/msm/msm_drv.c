@@ -314,17 +314,24 @@ err_put_dev:
  * DRM operations:
  */
 
-static void load_gpu(struct drm_device *dev)
+static int load_gpu(struct drm_device *dev)
 {
 	static DEFINE_MUTEX(init_lock);
 	struct msm_drm_private *priv = dev->dev_private;
+	int ret = 0;
 
 	mutex_lock(&init_lock);
 
 	if (!priv->gpu)
 		priv->gpu = adreno_load_gpu(dev);
 
+	/* A GPU-backed headless device has no KMS-only fallback. */
+	if (!priv->kms_init && priv->gpu_pdev &&
+	    dev->dev->parent == &priv->gpu_pdev->dev && !priv->gpu)
+		ret = -ENODEV;
+
 	mutex_unlock(&init_lock);
+	return ret;
 }
 
 static int context_init(struct drm_device *dev, struct drm_file *file)
@@ -353,10 +360,12 @@ static int context_init(struct drm_device *dev, struct drm_file *file)
 
 static int msm_open(struct drm_device *dev, struct drm_file *file)
 {
-	/* For now, load gpu on open.. to avoid the requirement of having
-	 * firmware in the initrd.
-	 */
-	load_gpu(dev);
+	int ret;
+
+	/* Load GPU on open so firmware may be absent from the initrd. */
+	ret = load_gpu(dev);
+	if (ret)
+		return ret;
 
 	return context_init(dev, file);
 }
@@ -896,6 +905,19 @@ static int add_gpu_components(struct device *dev,
 			      struct component_match **matchptr)
 {
 	struct device_node *np;
+
+	/* A render-only child must bind its own GPU, even if another GPU
+	 * appears first in the device tree. Its parent outlives the child.
+	 */
+	if (!dev->of_node && dev->parent && dev->parent->of_node &&
+	    of_match_node(msm_gpu_match, dev->parent->of_node)) {
+		if (!of_device_is_available(dev->parent->of_node) ||
+		    !device_iommu_mapped(dev->parent))
+			return -ENODEV;
+
+		component_match_add(dev, matchptr, component_compare_dev, dev->parent);
+		return 0;
+	}
 
 	np = of_find_matching_node(NULL, msm_gpu_match);
 	if (!np)

@@ -6,6 +6,8 @@
  * Copyright (c) 2014,2017 The Linux Foundation. All rights reserved.
  */
 
+#include <linux/of_address.h>
+
 #include "adreno_gpu.h"
 
 bool hang_debug = false;
@@ -700,9 +702,6 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 	if (ret)
 		return ret;
 
-	dev->platform_data = &config;
-	priv->gpu_pdev = to_platform_device(dev);
-
 	info = adreno_info(config.chip_id);
 	if (!info) {
 		dev_warn(drm->dev, "Unknown GPU revision: %"ADRENO_CHIPID_FMT"\n",
@@ -711,6 +710,8 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 	}
 
 	config.info = info;
+	dev->platform_data = &config;
+	priv->gpu_pdev = to_platform_device(dev);
 
 	DBG("Found GPU: %"ADRENO_CHIPID_FMT, ADRENO_CHIPID_ARGS(config.chip_id));
 
@@ -721,14 +722,20 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 	gpu = info->init(drm);
 	if (IS_ERR(gpu)) {
 		dev_warn(drm->dev, "failed to load adreno gpu\n");
-		return PTR_ERR(gpu);
+		ret = PTR_ERR(gpu);
+		goto err_clear;
 	}
 
 	ret = dev_pm_opp_of_find_icc_paths(dev, NULL);
-	if (ret)
-		return ret;
+	if (!ret)
+		return 0;
 
-	return 0;
+	/* A failed component bind does not get a matching unbind. */
+	gpu->funcs->destroy(gpu);
+err_clear:
+	priv->gpu_pdev = NULL;
+	dev->platform_data = NULL;
+	return ret;
 }
 
 static int adreno_system_suspend(struct device *dev);
@@ -741,8 +748,9 @@ static void adreno_unbind(struct device *dev, struct device *master,
 	if (pm_runtime_enabled(dev))
 		WARN_ON_ONCE(adreno_system_suspend(dev));
 	gpu->funcs->destroy(gpu);
-
+	priv->gpu = NULL;
 	priv->gpu_pdev = NULL;
+	dev->platform_data = NULL;
 }
 
 static const struct component_ops a3xx_ops = {
@@ -768,6 +776,75 @@ static void adreno_device_register_headless(void)
 	platform_device_register_full(&dummy_info);
 }
 
+/* OP9 bring-up only. Never claim a second master when MDSS is enabled. */
+static bool op9_render_only;
+module_param(op9_render_only, bool, 0400);
+MODULE_PARM_DESC(op9_render_only, "Experimental OP9 render-only mode, no MDSS");
+
+static void op9_drop_master(void *data)
+{
+	platform_device_unregister(data);
+}
+
+static int op9_add_master(struct device *dev)
+{
+	struct platform_device_info info = {
+		.parent = dev,
+		.name = "msm",
+		.id = PLATFORM_DEVID_NONE,
+		.dma_mask = ~0ULL,
+	};
+	struct platform_device *master;
+	struct device_node *mdss, *zap, *mem, *gmu;
+	struct resource res;
+	bool allowed;
+
+	if (!op9_render_only || !of_machine_is_compatible("oneplus,lemonade"))
+		return 0;
+	if (!of_device_is_compatible(dev->of_node, "qcom,adreno-660.1") ||
+	    !of_device_is_available(dev->of_node))
+		return 0;
+
+	mdss = of_find_node_by_path("/soc@0/display-subsystem@ae00000");
+	allowed = mdss && of_device_is_compatible(mdss, "qcom,sm8350-mdss") &&
+		  of_property_match_string(mdss, "status", "disabled") == 0;
+	of_node_put(mdss);
+	if (!allowed)
+		return 0;
+
+	if (!device_iommu_mapped(dev))
+		return -ENODEV;
+
+	gmu = of_parse_phandle(dev->of_node, "qcom,gmu", 0);
+	allowed = gmu && of_device_is_available(gmu) &&
+		  of_device_is_compatible(gmu, "qcom,adreno-gmu-660.1") &&
+		  of_property_present(gmu, "iommus") &&
+		  of_property_match_string(gmu, "power-domain-names", "cx") >= 0 &&
+		  of_property_match_string(gmu, "power-domain-names", "gx") >= 0;
+	of_node_put(gmu);
+	if (!allowed)
+		return -ENODEV;
+
+	zap = of_get_child_by_name(dev->of_node, "zap-shader");
+	mem = zap ? of_parse_phandle(zap, "memory-region", 0) : NULL;
+	allowed = mem && of_device_is_available(zap) && of_device_is_available(mem) &&
+		  of_property_match_string(zap, "firmware-name",
+		  "qcom/sm8350/OnePlus/lemonade/a660_zap.mbn") == 0 &&
+		  of_property_present(mem, "no-map") &&
+		  !of_address_to_resource(mem, 0, &res) &&
+		  res.start == 0x8b51a000 && resource_size(&res) == SZ_8K;
+	of_node_put(mem);
+	of_node_put(zap);
+	if (!allowed)
+		return -ENODEV;
+
+	master = platform_device_register_full(&info);
+	if (IS_ERR(master))
+		return PTR_ERR(master);
+
+	return devm_add_action_or_reset(dev, op9_drop_master, master);
+}
+
 static int adreno_probe(struct platform_device *pdev)
 {
 
@@ -779,6 +856,13 @@ static int adreno_probe(struct platform_device *pdev)
 
 	if (of_device_is_compatible(pdev->dev.of_node, "amd,imageon"))
 		adreno_device_register_headless();
+	else {
+		ret = op9_add_master(&pdev->dev);
+		if (ret) {
+			component_del(&pdev->dev, &a3xx_ops);
+			return ret;
+		}
+	}
 
 	return 0;
 }
