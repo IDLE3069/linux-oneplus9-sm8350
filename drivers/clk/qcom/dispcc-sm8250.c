@@ -5,10 +5,12 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/reset-controller.h>
+#include <linux/slab.h>
 
 #include <dt-bindings/clock/qcom,dispcc-sm8250.h>
 
@@ -1251,10 +1253,136 @@ static const struct of_device_id disp_cc_sm8250_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, disp_cc_sm8250_match_table);
 
+/*
+ * OP9 fixed simplefb experiment.  An unrelated clock registration may
+ * revisit an orphaned DSI mux with the DISPCC power domain suspended.
+ * Keep both unused DSI clock subtrees out of the CCF in this boot only.
+ * No RPM transitions or extra locking in CCF callbacks.
+ */
+static bool op9_skip_dsi;
+module_param(op9_skip_dsi, bool, 0444);
+MODULE_PARM_DESC(op9_skip_dsi, "Omit unused DSI byte/pixel clocks on headless lemonade");
+
+static bool op9_dsi_clock(unsigned int id)
+{
+	switch (id) {
+	case DISP_CC_MDSS_BYTE0_CLK:
+	case DISP_CC_MDSS_BYTE0_CLK_SRC:
+	case DISP_CC_MDSS_BYTE0_DIV_CLK_SRC:
+	case DISP_CC_MDSS_BYTE0_INTF_CLK:
+	case DISP_CC_MDSS_BYTE1_CLK:
+	case DISP_CC_MDSS_BYTE1_CLK_SRC:
+	case DISP_CC_MDSS_BYTE1_DIV_CLK_SRC:
+	case DISP_CC_MDSS_BYTE1_INTF_CLK:
+	case DISP_CC_MDSS_PCLK0_CLK:
+	case DISP_CC_MDSS_PCLK0_CLK_SRC:
+	case DISP_CC_MDSS_PCLK1_CLK:
+	case DISP_CC_MDSS_PCLK1_CLK_SRC:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Reject malformed clocks or a possible user, including simplefb. */
+static int op9_check_dsi_users(struct device_node *cc, const char *property)
+{
+	struct of_phandle_iterator it;
+	struct device_node *np;
+	int ret, len;
+
+	for_each_node_with_property(np, property) {
+		if (!of_device_is_available(np))
+			continue;
+		if (!of_get_property(np, property, &len) || len % sizeof(u32)) {
+			ret = -EINVAL;
+			goto put;
+		}
+		ret = of_phandle_iterator_init(&it, np, property, "#clock-cells", -1);
+		if (ret)
+			goto put;
+		while (!(ret = of_phandle_iterator_next(&it))) {
+			if (it.node != cc)
+				continue;
+			if (it.cur_count != 1 ||
+			    op9_dsi_clock(be32_to_cpup(it.cur))) {
+				of_node_put(it.node);
+				ret = -EBUSY;
+				goto put;
+			}
+		}
+		if (ret != -ENOENT)
+			goto put;
+	}
+	return 0;
+put:
+	of_node_put(np);
+	return ret;
+}
+
+static int op9_filter_dsi(struct device *dev, struct qcom_cc_desc *desc)
+{
+	static const char * const disabled[] = {
+		"/soc@0/display-subsystem@ae00000",
+		"/soc@0/display-subsystem@ae00000/dsi@ae94000",
+		"/soc@0/display-subsystem@ae00000/dsi@ae96000",
+		"/soc@0/display-subsystem@ae00000/phy@ae94400",
+		"/soc@0/display-subsystem@ae00000/phy@ae96400",
+	};
+	static const char * const props[] = {
+		"clocks", "assigned-clocks", "assigned-clock-parents",
+	};
+	struct device_node *np;
+	struct clk_regmap **clks;
+	const char *status;
+	unsigned int i;
+	int ret;
+
+	if (!op9_skip_dsi || !of_machine_is_compatible("oneplus,lemonade") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,sm8350-dispcc"))
+		return 0;
+
+	/* Require explicit disabled status. Do not infer it from a missing node. */
+	for (i = 0; i < ARRAY_SIZE(disabled); i++) {
+		np = of_find_node_by_path(disabled[i]);
+		if (!np)
+			return -ENODEV;
+		ret = of_property_read_string(np, "status", &status);
+		if (!ret && strcmp(status, "disabled"))
+			ret = -EBUSY;
+		of_node_put(np);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(props); i++) {
+		ret = op9_check_dsi_users(dev->of_node, props[i]);
+		if (ret)
+			return ret;
+	}
+
+	/* qcom_cc_really_probe() retains the array beyond probe. */
+	clks = devm_kmemdup(dev, desc->clks, array_size(desc->num_clks, sizeof(*clks)),
+			    GFP_KERNEL);
+	if (!clks)
+		return -ENOMEM;
+	for (i = 0; i < desc->num_clks; i++)
+		if (op9_dsi_clock(i))
+			clks[i] = NULL;
+	desc->clks = clks;
+	return 0;
+}
+
 static int disp_cc_sm8250_probe(struct platform_device *pdev)
 {
+	struct qcom_cc_desc desc = disp_cc_sm8250_desc;
 	struct regmap *regmap;
 	int ret;
+
+	ret = op9_filter_dsi(&pdev->dev, &desc);
+	if (ret == -ENOMEM)
+		return ret;
+	if (ret)
+		dev_warn(&pdev->dev, "OP9 DSI filter refused (%d), using stock clocks\n", ret);
 
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret)
@@ -1355,8 +1483,8 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 		disp_cc_pll1_init.ops = &clk_alpha_pll_lucid_5lpe_ops;
 		disp_cc_pll1.vco_table = lucid_5lpe_vco;
 
-		disp_cc_sm8250_clocks[DISP_CC_MDSS_EDP_GTC_CLK] = NULL;
-		disp_cc_sm8250_clocks[DISP_CC_MDSS_EDP_GTC_CLK_SRC] = NULL;
+		desc.clks[DISP_CC_MDSS_EDP_GTC_CLK] = NULL;
+		desc.clks[DISP_CC_MDSS_EDP_GTC_CLK_SRC] = NULL;
 	}
 
 	clk_lucid_pll_configure(&disp_cc_pll0, regmap, &disp_cc_pll0_config);
@@ -1368,7 +1496,10 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 	/* DISP_CC_XO_CLK always-on */
 	regmap_update_bits(regmap, 0x605c, BIT(0), BIT(0));
 
-	ret = qcom_cc_really_probe(pdev, &disp_cc_sm8250_desc, regmap);
+	ret = qcom_cc_really_probe(pdev, &desc, regmap);
+	if (!ret && desc.clks != disp_cc_sm8250_desc.clks)
+		dev_info(&pdev->dev,
+			 "OP9: omitting unused DSI byte and pixel clocks (provider registered)\n");
 
 	pm_runtime_put(&pdev->dev);
 
