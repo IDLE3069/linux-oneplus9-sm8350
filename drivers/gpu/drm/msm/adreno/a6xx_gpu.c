@@ -2637,6 +2637,7 @@ a6xx_create_address_space(struct msm_gpu *gpu, struct platform_device *pdev)
 static struct msm_gem_address_space *
 a6xx_create_private_address_space(struct msm_gpu *gpu)
 {
+	struct msm_gem_address_space *aspace;
 	struct msm_mmu *mmu;
 
 	mmu = msm_iommu_pagetable_create(gpu->aspace->mmu);
@@ -2644,9 +2645,13 @@ a6xx_create_private_address_space(struct msm_gpu *gpu)
 	if (IS_ERR(mmu))
 		return ERR_CAST(mmu);
 
-	return msm_gem_address_space_create(mmu,
+	aspace = msm_gem_address_space_create(mmu,
 		"gpu", 0x100000000ULL,
 		adreno_private_address_space_size(gpu));
+	if (IS_ERR(aspace))
+		mmu->funcs->destroy(mmu);
+
+	return aspace;
 }
 
 static uint32_t a6xx_get_rptr(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
@@ -2856,8 +2861,10 @@ struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 
 	/* Check if there is a GMU phandle and set it up */
 	node = of_parse_phandle(pdev->dev.of_node, "qcom,gmu", 0);
-	/* FIXME: How do we gracefully handle this? */
-	BUG_ON(!node);
+	if (!node) {
+		kfree(a6xx_gpu);
+		return ERR_PTR(-ENODEV);
+	}
 
 	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node, "qcom,adreno-gmu-wrapper");
 
@@ -2872,7 +2879,9 @@ struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 
 	ret = a6xx_set_supported_hw(&pdev->dev, config->info);
 	if (ret) {
-		a6xx_destroy(&(a6xx_gpu->base.base));
+		of_node_put(node);
+		a6xx_llc_slices_destroy(a6xx_gpu);
+		kfree(a6xx_gpu);
 		return ERR_PTR(ret);
 	}
 
@@ -2883,6 +2892,7 @@ struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	else
 		ret = adreno_gpu_init(dev, pdev, adreno_gpu, &funcs, 1);
 	if (ret) {
+		of_node_put(node);
 		a6xx_destroy(&(a6xx_gpu->base.base));
 		return ERR_PTR(ret);
 	}

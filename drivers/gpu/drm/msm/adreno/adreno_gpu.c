@@ -209,12 +209,17 @@ adreno_iommu_create_address_space(struct msm_gpu *gpu,
 	u64 start, size;
 
 	mmu = msm_iommu_gpu_new(&pdev->dev, gpu, quirks);
+	/* The GPU-backed headless master has no fallback VRAM allocation. */
+	if (!mmu && !gpu->dev->dev->of_node && gpu->dev->dev->parent == &pdev->dev)
+		return ERR_PTR(-ENODEV);
 	if (IS_ERR_OR_NULL(mmu))
 		return ERR_CAST(mmu);
 
 	geometry = msm_iommu_get_geometry(mmu);
-	if (IS_ERR(geometry))
-		return ERR_CAST(geometry);
+	if (IS_ERR(geometry)) {
+		aspace = ERR_CAST(geometry);
+		goto err_detach;
+	}
 
 	/*
 	 * Use the aperture start or SZ_16M, whichever is greater. This will
@@ -222,14 +227,21 @@ adreno_iommu_create_address_space(struct msm_gpu *gpu,
 	 * allowing room in the lower 32 bits for GMEM and whatnot
 	 */
 	start = max_t(u64, SZ_16M, geometry->aperture_start);
+	if (start > geometry->aperture_end) {
+		aspace = ERR_PTR(-ERANGE);
+		goto err_detach;
+	}
 	size = geometry->aperture_end - start + 1;
 
 	aspace = msm_gem_address_space_create(mmu, "gpu",
 		start & GENMASK_ULL(48, 0), size);
 
-	if (IS_ERR(aspace) && !IS_ERR(mmu))
-		mmu->funcs->destroy(mmu);
+	if (!IS_ERR(aspace))
+		return aspace;
 
+err_detach:
+	mmu->funcs->detach(mmu);
+	mmu->funcs->destroy(mmu);
 	return aspace;
 }
 

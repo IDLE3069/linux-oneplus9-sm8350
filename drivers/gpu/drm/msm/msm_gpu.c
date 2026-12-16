@@ -908,6 +908,8 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 		goto fail;
 	}
 
+	/* From here on, cleanup owns a live IRQ even on probe failure. */
+	gpu->pdev = pdev;
 	ret = get_clocks(pdev, gpu);
 	if (ret)
 		goto fail;
@@ -928,7 +930,6 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	if (IS_ERR(gpu->gpu_cx))
 		gpu->gpu_cx = NULL;
 
-	gpu->pdev = pdev;
 	platform_set_drvdata(pdev, &gpu->adreno_smmu);
 
 	msm_devfreq_init(gpu);
@@ -990,6 +991,7 @@ fail:
 	}
 
 	msm_gem_kernel_put(gpu->memptrs_bo, gpu->aspace);
+	gpu->memptrs_bo = NULL;
 
 	platform_set_drvdata(pdev, NULL);
 	return ret;
@@ -1000,6 +1002,10 @@ void msm_gpu_cleanup(struct msm_gpu *gpu)
 	int i;
 
 	DBG("%s", gpu->name);
+
+	/* Component devres are released after our caller frees the GPU. */
+	if (gpu->pdev)
+		devm_free_irq(&gpu->pdev->dev, gpu->irq, gpu);
 
 	for (i = 0; i < ARRAY_SIZE(gpu->rb); i++) {
 		msm_ringbuffer_destroy(gpu->rb[i]);
@@ -1019,5 +1025,6 @@ void msm_gpu_cleanup(struct msm_gpu *gpu)
 
 	msm_devfreq_cleanup(gpu);
 
-	platform_set_drvdata(gpu->pdev, NULL);
+	if (gpu->pdev)
+		platform_set_drvdata(gpu->pdev, NULL);
 }
