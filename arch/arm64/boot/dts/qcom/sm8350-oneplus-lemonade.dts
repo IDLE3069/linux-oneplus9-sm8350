@@ -24,6 +24,10 @@
 	status = "okay";
 };
 
+&gpu {
+	status = "okay";
+};
+
 &i2c4 {
 	touchscreen@48 {
 		compatible = "samsung,s6sy761";
