@@ -14,6 +14,31 @@
 	model = "OnePlus 9";
 };
 
+/*
+ * Disable deep PSCI CPU and cluster power-collapse states on LE2110.
+ * Under OEM Gunyah EL2 firmware (haven-35898553a prod), entering deep
+ * PSCI OSI sleep with local-timer-stop and arch_mem_timer (SPI 38)
+ * tick-broadcast migration can trigger a fatal EL2 assertion in
+ * vgic_redeliver_lr (hyp/vm/vgic/src/deliver.c:684), dropping the
+ * device into Qualcomm 900E RamDump. Architectural WFI remains active.
+ * See tools/usb/oneplus9/DEBUG-GUNYAH-VGIC-900E.md for details.
+ */
+&LITTLE_CPU_SLEEP_0 {
+	status = "disabled";
+};
+
+&BIG_CPU_SLEEP_0 {
+	status = "disabled";
+};
+
+&CLUSTER_SLEEP_APSS_OFF {
+	status = "disabled";
+};
+
+&CLUSTER_SLEEP_AOSS_SLEEP {
+	status = "disabled";
+};
+
 &bluetooth {
 	pinctrl-0 = <&bt_active>,
 		    <&rf_cable_ant0_active>,
