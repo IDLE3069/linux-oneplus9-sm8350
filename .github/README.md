@@ -1,12 +1,12 @@
 # 一加 9（LE2110）主线 Linux 内核适配
 
-这份 Linux 内核源码基于 Linux 6.7 与 postmarketOS 的 SM8350 分支，面向运行 postmarketOS 的一加 9 标准版（LE2110，`lemonade`），在启用 USB 3.0 外设模式的基础上，补充了无屏运行、Adreno 660 无头渲染、蓝牙初始化与 I/O 记账等已实机验证的修复。
+这份 Linux 内核源码基于 Linux 6.7 与 postmarketOS 的 SM8350 分支，面向运行 postmarketOS 的一加 9 标准版（LE2110，`lemonade`），在启用 USB 3.0 外设模式的基础上，补充了无屏运行、Adreno 660 无头渲染、蓝牙初始化、I/O 记账以及深层 PSCI 休眠 900E 宕机规避等已实机验证的修复。
 
-[USB 3.0 构建、安装与测试记录](../tools/usb/oneplus9/README.md) · [USB 3.0 设备树改动](../arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonade-usb3.dtsi) · [USB 3.0 内核配置片段](../arch/arm64/configs/lemonade-usb3.config) · [I/O 记账内核配置片段](../arch/arm64/configs/lemonade-io.config)
+[USB 3.0 构建、安装与测试记录](../tools/usb/oneplus9/README.md) · [Gunyah 900E 宕机排查与规避](../tools/usb/oneplus9/DEBUG-GUNYAH-VGIC-900E.md) · [USB 3.0 设备树改动](../arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonade-usb3.dtsi) · [USB 3.0 内核配置片段](../arch/arm64/configs/lemonade-usb3.config) · [I/O 记账内核配置片段](../arch/arm64/configs/lemonade-io.config)
 
 ## 新增改动一览
 
-除原有的 USB 3.0 外设模式（5 Gb/s SuperSpeed NCM/ACM 及断线恢复）外，`main` 分支还包含以下 5 组已在一加 9 真机验证的内核补丁：
+除原有的 USB 3.0 外设模式（5 Gb/s SuperSpeed NCM/ACM 及断线恢复）外，`main` 分支还包含以下 6 组已在一加 9 真机验证的内核补丁与配置：
 
 1. **无屏 DSI 时钟过滤（`dispcc_sm8250`）**
    - 改动文件：`drivers/clk/qcom/dispcc-sm8250.c`
@@ -25,6 +25,9 @@
 5. **GENI 串口与 QCA6490 蓝牙初始化修复**
    - 改动文件：`drivers/tty/serial/qcom_geni_serial.c`、`drivers/bluetooth/hci_qca.c`、`drivers/bluetooth/btqca.c`
    - 修复 GENI UART 收到空包 RX DMA 完成中断后未重新装填缓冲区导致串口停滞的问题；为 QCA6490 补齐波特率切换前后的 UART 流控、下电 100 ms 复位延时，并恢复标准的 10 秒初始化超时。
+6. **禁用深层 PSCI CPU/集群休眠（规避 Gunyah EL2 900E 宕机）**
+   - 改动文件：`arch/arm64/boot/dts/qcom/sm8350-oneplus-lemonade.dts`、`tools/usb/oneplus9/DEBUG-GUNYAH-VGIC-900E.md`、`tools/usb/oneplus9/op9-disable-deep-cpuidle.start`
+   - 在 `lemonade` 设备树中禁用 `LITTLE_CPU_SLEEP_0`、`BIG_CPU_SLEEP_0`、`CLUSTER_SLEEP_APSS_OFF`、`CLUSTER_SLEEP_AOSS_SLEEP`，仅保留架构级 `WFI`，根断 OEM Gunyah EL2（`haven-35898553a prod`）在深睡及 `arch_mem_timer`（SPI 38）跨核广播下触发 `vgic_redeliver_lr` 断言进入 900E 的竞态；详见[排查与规避文档](../tools/usb/oneplus9/DEBUG-GUNYAH-VGIC-900E.md)。
 
 ### 无头模式推荐内核启动参数
 
@@ -34,7 +37,7 @@
 dispcc_sm8250.op9_skip_dsi=1 msm.op9_render_only=1
 ```
 
-若设备仍连接原生 DSI 屏幕，请不要添加上述两个参数。
+若设备仍连接原生 DSI 屏幕，请不要添加上述两个参数。若打包镜像时仍沿用旧版 DTB（未包含本仓库的深睡禁用改动），建议额外追加 `cpuidle.off=1` 或部署 `tools/usb/oneplus9/op9-disable-deep-cpuidle.start`。
 
 ## USB 3.0 外设模式
 
@@ -70,6 +73,6 @@ python3 -B -m unittest discover -s tools/usb/oneplus9 -p test_usb_link.py
 
 `pmos-v26.06` 保留 Linux v6.7 快照及后续 138 个[上游提交](https://gitlab.com/sm8350-mainline/linux/-/tree/ffb1b0db511df03829fa0c9682f2412c0db7f717)。`main` 在此基础上加入 LE2110 适配。这是实验性内核分支，不保证持续提供安全更新。
 
-Linux 内核沿用 [GPLv2（仅限第 2 版，附系统调用例外）](../COPYING)，LE2110 设备树沿用 BSD-3-Clause。五个独立用户空间脚本和可选的 USB 功率采集补丁采用 [GPLv3（仅限第 3 版）](../tools/usb/oneplus9/COPYING.GPL-3.0)。NetworkManager 调度脚本补丁保留 GPLv3 或更高版本。
+Linux 内核沿用 [GPLv2（仅限第 2 版，附系统调用例外）](../COPYING)，LE2110 设备树沿用 BSD-3-Clause。独立用户空间脚本和可选的 USB 功率采集补丁采用 [GPLv3（仅限第 3 版）](../tools/usb/oneplus9/COPYING.GPL-3.0)。NetworkManager 调度脚本补丁保留 GPLv3 或更高版本。
 
 详见[各组件许可](../tools/usb/oneplus9/README.md#补丁来源与许可)和[功率采集补丁声明](../tools/usb/oneplus9/README.md#功率采集补丁声明)。

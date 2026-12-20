@@ -8,7 +8,9 @@
 - 无屏 DSI 时钟过滤（dispcc_sm8250.op9_skip_dsi=1）；
 - Adreno 660 无头渲染模式（msm.op9_render_only=1）与 GPU 设备树节点启用；
 - GENI 串口空包重装与 QCA6490 蓝牙流控、下电延时及超时修复；
-- 可选的 I/O 记账内核配置片段（arch/arm64/configs/lemonade-io.config）。
+- 可选的 I/O 记账内核配置片段（arch/arm64/configs/lemonade-io.config）；
+- 禁用深层 PSCI CPU/集群休眠，规避 Gunyah EL2 900E 宕机（见
+  tools/usb/oneplus9/DEBUG-GUNYAH-VGIC-900E.md）。
 
 改动总览见 .github/README.md；USB 3.0 的设备要求、构建步骤、断线恢复
 和实测数据见 tools/usb/oneplus9/README.md。启动镜像需要从自己的设备准备。
@@ -25,5 +27,5 @@ Documentation/ 下有内核开发者和用户指南，其中许多文档使用
 reStructuredText 格式。运行 make htmldocs 或 make pdfdocs 可以生成
 HTML 或 PDF 文档。在线版见 https://www.kernel.org/doc/html/latest/ 。
 
-Linux 内核沿用 GPLv2，详见 COPYING。LE2110 的五个独立用户空间脚本
+Linux 内核沿用 GPLv2，详见 COPYING。LE2110 的独立用户空间脚本
 采用 GPLv3。设备树和外部程序补丁的许可见 tools/usb/oneplus9/README.md。

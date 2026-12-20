@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Disable SM8350 deep PSCI cpuidle states (cpu-sleep-0-0 / cpu-sleep-1-0) to
+# work around a Gunyah EL2 hypervisor vgic_redeliver_lr assertion while keeping
+# architectural WFI (state0) active.
+set -eu
+
+disabled=0
+for state_dir in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[1-9]*; do
+	[ -d "$state_dir" ] || continue
+	[ -r "$state_dir/name" ] && [ -w "$state_dir/disable" ] || continue
+	name="$(cat "$state_dir/name" 2>/dev/null || true)"
+	case "$name" in
+	cpu-sleep-*)
+		echo 1 > "$state_dir/disable"
+		disabled=$((disabled + 1))
+		;;
+	esac
+done
+
+if command -v logger >/dev/null 2>&1; then
+	logger -t op9-cpuidle "Disabled $disabled deep PSCI cpuidle state(s); WFI remains active"
+fi
